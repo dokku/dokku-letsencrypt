@@ -170,6 +170,7 @@ fn-letsencrypt-acme-revoke() {
   local APP="$1"
 
   fn-letsencrypt-lego-ensure-supported
+  fn-letsencrypt-lego-ensure-migrated "$APP"
 
   fn-letsencrypt-create-root "$APP"
 
@@ -552,6 +553,9 @@ fn-letsencrypt-configure-and-get-dir() {
   config_hash="$(fn-letsencrypt-config-hash "$APP")"
   config_dir="$le_root/certs/$config_hash"
   mkdir -p "$config_dir"
+  if ! fn-letsencrypt-lego-storage-needs-migration "$config_dir"; then
+    touch "$config_dir/$LETSENCRYPT_LEGO_V5_MARKER"
+  fi
 
   rm -f "$config_dir/docker.env"
   touch "$config_dir/docker.env"
@@ -719,6 +723,7 @@ fn-letsencrypt-enable() {
     return 0
   fi
 
+  fn-letsencrypt-lego-ensure-migrated "$APP"
   fn-letsencrypt-ensure-http-port "$APP"
   fn-letsencrypt-acme-proxy-enable "$APP"
   fn-letsencrypt-acme-execute-challenge "$APP" || EXIT_CODE=$? # remove ACME proxy even if this fails
@@ -1108,6 +1113,9 @@ fn-letsencrypt-report-add-dns-provider-keys() {
 
 # --- lego v5 ---
 
+# marks a lego storage root as using the v5 layout
+LETSENCRYPT_LEGO_V5_MARKER=".lego-v5"
+
 fn-letsencrypt-lego-image-major-version() {
   declare desc="print the lego major version named by the image tag, if the tag names one"
   local version="${PLUGIN_IMAGE_VERSION#v}"
@@ -1135,6 +1143,24 @@ fn-letsencrypt-lego-ensure-supported() {
   dokku_log_warn "Remove the LETSENCRYPT_IMAGE_VERSION override, point it at a lego v5 image,"
   dokku_log_warn "or install letsencrypt plugin 0.25.x to keep using lego v4."
   dokku_log_fail "Unsupported lego version"
+}
+
+fn-letsencrypt-lego-ensure-migrated() {
+  declare desc="fail when storage this app's lego run would use is still in the lego v4 layout"
+  declare APP="$1"
+  local account_dir config_dir
+
+  # lego v5 silently creates a new account key when it finds a v4-layout account
+  account_dir="$(fn-letsencrypt-shared-accounts-dir)/$(fn-letsencrypt-account-server-dir "$APP")/$(fn-letsencrypt-computed-email "$APP")"
+  config_dir="$DOKKU_ROOT/$APP/letsencrypt/certs/$(fn-letsencrypt-config-hash "$APP")"
+
+  if [[ ! -d "$account_dir/keys" ]] && ! fn-letsencrypt-lego-storage-needs-migration "$config_dir"; then
+    return 0
+  fi
+
+  dokku_log_warn "letsencrypt storage for $APP is still in the lego v4 layout."
+  dokku_log_warn "It is migrated when the plugin is installed or updated; run 'sudo dokku plugin:install' to retry."
+  dokku_log_fail "Storage not migrated to lego v5"
 }
 
 fn-letsencrypt-translate-lego-args() {
@@ -1188,4 +1214,144 @@ fn-letsencrypt-translate-lego-args() {
   done
 
   echo "${translated[*]}"
+}
+
+fn-letsencrypt-lego-storage-needs-migration() {
+  declare desc="return 0 when a lego storage root still holds v4-layout files"
+  declare ROOT="$1"
+
+  [[ -d "$ROOT" ]] || return 1
+  [[ -f "$ROOT/$LETSENCRYPT_LEGO_V5_MARKER" ]] && return 1
+
+  if [[ -d "$ROOT/accounts" ]] && [[ -n "$(find "$ROOT/accounts" -mindepth 3 -maxdepth 3 -type d -name keys -print -quit 2>/dev/null)" ]]; then
+    return 0
+  fi
+
+  # directories are marked before lego v5 uses them, so unmarked certificates are v4
+  if compgen -G "$ROOT/certificates/*.json" >/dev/null; then
+    return 0
+  fi
+
+  return 1
+}
+
+fn-letsencrypt-lego-accounts-need-migration() {
+  declare desc="return 0 when the shared accounts directory still holds v4-layout accounts"
+  declare ACCOUNTS_DIR="$1"
+
+  [[ -d "$ACCOUNTS_DIR" ]] || return 1
+  [[ -n "$(find "$ACCOUNTS_DIR" -mindepth 3 -maxdepth 3 -type d -name keys -print -quit 2>/dev/null)" ]]
+}
+
+fn-letsencrypt-lego-backup() {
+  declare desc="write a private tarball of a lego storage directory before migrating it"
+  declare SOURCE_DIR="$1" LABEL="$2"
+  local backups_dir backup_file
+
+  backups_dir="$DOKKU_LIB_ROOT/data/letsencrypt/--global/backups"
+  mkdir -p "$backups_dir"
+  chmod 0700 "$backups_dir"
+  backup_file="$backups_dir/lego-v4-${LABEL}-$(date +%Y%m%d%H%M%S).tar.gz"
+
+  (umask 077 && tar -czf "$backup_file" -C "$SOURCE_DIR" .) || return 1
+  echo "$backup_file"
+}
+
+fn-letsencrypt-lego-run-migrate() {
+  declare desc="run 'lego migrate' at /certs; args: docker user, volume args, '--', migrate flags"
+  declare DOCKER_USER="$1"
+  shift 1
+  local volume_args=() migrate_args=()
+  while [[ $# -gt 0 ]] && [[ "$1" != "--" ]]; do
+    volume_args+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  migrate_args=("$@")
+
+  # migrate prompts for confirmation and writes a suggested config into its cwd
+  docker run --rm -i \
+    --user "$DOCKER_USER" \
+    --tmpfs /lego-migrate \
+    -w /lego-migrate \
+    "${volume_args[@]}" \
+    "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
+    migrate --path /certs "${migrate_args[@]}" <<<"Y" 2>&1 | sed "s/^/       /"
+  return "${PIPESTATUS[0]}"
+}
+
+fn-letsencrypt-lego-migrate-shared-accounts() {
+  declare desc="migrate the shared accounts directory to the lego v5 layout"
+  declare ACCOUNTS_DIR="$1" ACCOUNTS_HOST_DIR="$2" DOCKER_USER="$3"
+  local backup_file
+
+  [[ -d "$ACCOUNTS_DIR" ]] || return 0
+
+  fn-letsencrypt-lego-accounts-need-migration "$ACCOUNTS_DIR" || return 0
+
+  dokku_log_info1 "Migrating shared ACME accounts to the lego v5 layout"
+  if ! backup_file="$(fn-letsencrypt-lego-backup "$ACCOUNTS_DIR" "shared-accounts")"; then
+    dokku_log_warn "Could not back up $ACCOUNTS_DIR; not migrating it"
+    return 1
+  fi
+  dokku_log_verbose "Backup written to $backup_file"
+
+  fn-letsencrypt-lego-run-migrate "$DOCKER_USER" \
+    -v "$ACCOUNTS_HOST_DIR:/certs/accounts" -- --account-only
+}
+
+fn-letsencrypt-lego-migrate-config-dir() {
+  declare desc="migrate one per-app config hash directory to the lego v5 layout"
+  declare CONFIG_DIR="$1" CONFIG_HOST_DIR="$2" LABEL="$3" DOCKER_USER="$4"
+  local backup_file
+
+  [[ -d "$CONFIG_DIR" ]] || return 0
+
+  if ! fn-letsencrypt-lego-storage-needs-migration "$CONFIG_DIR"; then
+    touch "$CONFIG_DIR/$LETSENCRYPT_LEGO_V5_MARKER"
+    return 0
+  fi
+
+  if grep -qE -- '(^| )--filename([ =]|$)' "$CONFIG_DIR/config" 2>/dev/null; then
+    dokku_log_warn "$CONFIG_DIR was created with lego's --filename flag, which 'lego migrate' cannot handle"
+    dokku_log_warn "Remove --filename from lego-args and run 'dokku letsencrypt:enable <app> --force' to issue a fresh certificate"
+    return 1
+  fi
+
+  dokku_log_info1 "Migrating $LABEL to the lego v5 layout"
+  if ! backup_file="$(fn-letsencrypt-lego-backup "$CONFIG_DIR" "$LABEL")"; then
+    dokku_log_warn "Could not back up $CONFIG_DIR; not migrating it"
+    return 1
+  fi
+  dokku_log_verbose "Backup written to $backup_file"
+
+  fn-letsencrypt-lego-run-migrate "$DOCKER_USER" -v "$CONFIG_HOST_DIR:/certs" -- || return $?
+  touch "$CONFIG_DIR/$LETSENCRYPT_LEGO_V5_MARKER"
+}
+
+fn-letsencrypt-lego-migrate-all() {
+  declare desc="migrate every lego storage root on the host to the lego v5 layout"
+  declare DOCKER_USER="$1"
+  local app_le_certs config_dir app hash status=0
+
+  fn-letsencrypt-lego-migrate-shared-accounts \
+    "$DOKKU_LIB_ROOT/data/letsencrypt/--global/accounts" \
+    "$DOKKU_LIB_HOST_ROOT/data/letsencrypt/--global/accounts" \
+    "$DOCKER_USER" || status=1
+
+  for app_le_certs in "$DOKKU_ROOT"/*/letsencrypt/certs; do
+    [[ -d "$app_le_certs" ]] || continue
+    app="$(basename "$(dirname "$(dirname "$app_le_certs")")")"
+    while IFS= read -r config_dir; do
+      [[ -n "$config_dir" ]] || continue
+      hash="$(basename "$config_dir")"
+      fn-letsencrypt-lego-migrate-config-dir \
+        "$config_dir" \
+        "${DOKKU_HOST_ROOT:-$DOKKU_ROOT}/$app/letsencrypt/certs/$hash" \
+        "$app-$hash" \
+        "$DOCKER_USER" || status=1
+    done < <(find "$app_le_certs" -mindepth 1 -maxdepth 1 -type d)
+  done
+
+  return "$status"
 }
