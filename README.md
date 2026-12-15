@@ -15,12 +15,21 @@ The first command installs the plugin and pulls the `dokku/letsencrypt` Docker i
 
 To upgrade later, run `sudo dokku plugin:update letsencrypt`. The update step also migrates legacy `DOKKU_LETSENCRYPT_*` environment variables (`_EMAIL`, `_GRACEPERIOD`, `_ARGS`, `_SERVER`) and the older `lego-docker-args` property to their current property names, so no manual reconfiguration is needed.
 
+### Upgrading to lego v5
+
+This plugin now runs lego v5 instead of lego v4. Existing certificates are not reissued by the upgrade: each app keeps its certificate until it is due for renewal. Changes to be aware of:
+
+- **Hook environment variables.** Scripts started through lego's `--deploy-hook` receive `LEGO_HOOK_*` variables instead of `LEGO_CERT_*`/`LEGO_ACCOUNT_EMAIL`.
+- **DNS resolvers.** When no `--dns.resolvers` are given, lego v5 falls back to Cloudflare (`1.1.1.1`, `1.0.0.1`) instead of Google public DNS. Hosts that only allow outgoing DNS to specific resolvers should set `--dns.resolvers` in `lego-args`.
+
+lego v4 is no longer supported. If `LETSENCRYPT_IMAGE_VERSION` points at a lego v4 tag, the plugin refuses to run lego and tells you so. To keep using lego v4, stay on letsencrypt plugin 0.25.x.
+
 You can influence what the install and update commands do via the following host-level environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
 | `LETSENCRYPT_IMAGE` | `dokku/letsencrypt` | Docker image used for the lego container. Override this if you maintain a fork or a mirror. |
-| `LETSENCRYPT_IMAGE_VERSION` | image tag from this repo's `Dockerfile` | Tag of the lego image to pull and run. |
+| `LETSENCRYPT_IMAGE_VERSION` | image tag from this repo's `Dockerfile` | Tag of the lego image to pull and run. Must be lego v5 or newer. |
 | `LETSENCRYPT_DISABLE_PULL` | (unset) | Set to `true` to skip `docker pull` during install and update. Useful on air-gapped hosts where the image is already loaded. |
 
 ## Usage

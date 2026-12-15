@@ -111,7 +111,8 @@ fn-letsencrypt-acme-execute-challenge() {
   config_dirs="$(fn-letsencrypt-configure-and-get-dir "$APP")"
   host_config_dir="$(echo "$config_dirs" | cut -d: -f1)"
   container_config_dir="$(echo "$config_dirs" | cut -d: -f2)"
-  read -r -a config <"$container_config_dir/config"
+  local lego_argv=()
+  read -r -a lego_argv <<<"$(fn-letsencrypt-lego-run-args "$APP")"
   local docker_options_argv=()
   if [[ -f "$container_config_dir/docker_options" ]]; then
     read -r -a docker_options_argv <"$container_config_dir/docker_options"
@@ -137,7 +138,7 @@ fn-letsencrypt-acme-execute-challenge() {
       -v "$(fn-letsencrypt-shared-accounts-host-dir):/certs/accounts" \
       "${docker_options_argv[@]}" \
       "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
-      "${config[@]}" run 2>&1
+      "${lego_argv[@]}" 2>&1
   } 9>"$shared_accounts_lock" | tee "$lego_log" | sed "s/^/       /"
 
   local exit_code=${PIPESTATUS[0]}
@@ -168,6 +169,8 @@ fn-letsencrypt-acme-revoke() {
   declare desc="perform actual certificate revocation"
   local APP="$1"
 
+  fn-letsencrypt-lego-ensure-supported
+
   fn-letsencrypt-create-root "$APP"
 
   challenge_mode="HTTP-01"
@@ -186,7 +189,8 @@ fn-letsencrypt-acme-revoke() {
   config_dirs="$(fn-letsencrypt-configure-and-get-dir "$APP")"
   host_config_dir="$(echo "$config_dirs" | cut -d: -f1)"
   container_config_dir="$(echo "$config_dirs" | cut -d: -f2)"
-  read -r -a config <"$container_config_dir/config"
+  local lego_argv=()
+  read -r -a lego_argv <<<"$(fn-letsencrypt-lego-revoke-args "$APP")"
   local docker_options_argv=()
   if [[ -f "$container_config_dir/docker_options" ]]; then
     read -r -a docker_options_argv <"$container_config_dir/docker_options"
@@ -222,7 +226,7 @@ fn-letsencrypt-acme-revoke() {
       "${account_volume_args[@]}" \
       "${docker_options_argv[@]}" \
       "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
-      "${config[@]}" revoke 2>&1
+      "${lego_argv[@]}" 2>&1
   } 9>"$shared_accounts_lock" | tee "$lego_log" | sed "s/^/       /"
 
   local exit_code=${PIPESTATUS[0]}
@@ -437,10 +441,12 @@ fn-letsencrypt-check-email() {
 }
 
 fn-letsencrypt-config-string() {
-  declare desc="assemble the lego command-line config string (no side effects)"
+  declare desc="assemble the settings string that names an app's config hash directory (no side effects)"
   declare APP="$1"
   local cert_timeout config dns_provider domain domain_args domains email extra_args server
 
+  # Hashed into the config directory name, not passed to lego. Keep it byte-identical
+  # for unchanged settings, or every app gets a new directory and a new certificate.
   server="$(fn-letsencrypt-computed-server "$APP")"
 
   domains="$(fn-letsencrypt-app-domains "$APP")"
@@ -462,6 +468,57 @@ fn-letsencrypt-config-string() {
   fi
 
   echo "$config"
+}
+
+fn-letsencrypt-lego-challenge-args() {
+  declare desc="lego flags selecting the challenge type for an app"
+  declare APP="$1"
+  local dns_provider
+
+  dns_provider="$(fn-letsencrypt-computed-dns-provider "$APP")"
+  if [[ -n "$dns_provider" ]]; then
+    echo "--dns $dns_provider"
+  else
+    echo "--http --http.webroot /webroot"
+  fi
+}
+
+fn-letsencrypt-lego-domain-args() {
+  declare desc="lego --domains flags for an app"
+  declare APP="$1"
+  local domain domain_args=''
+
+  for domain in $(fn-letsencrypt-app-domains "$APP"); do
+    domain_args="$domain_args --domains $domain"
+  done
+  echo "${domain_args# }"
+}
+
+fn-letsencrypt-lego-run-args() {
+  declare desc="lego command line that obtains or renews an app's certificate"
+  declare APP="$1"
+  local challenge_args domain_args email extra_args server
+
+  server="$(fn-letsencrypt-computed-server "$APP")"
+  email="$(fn-letsencrypt-computed-email "$APP")"
+  challenge_args="$(fn-letsencrypt-lego-challenge-args "$APP")"
+  domain_args="$(fn-letsencrypt-lego-domain-args "$APP")"
+  extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
+
+  # v5 'run' only renews once lego deems it due, after a random sleep; the plugin
+  # has already decided a certificate is needed
+  echo "run $challenge_args --pem --accept-tos --cert.timeout 30 --path /certs --server $server --email $email --renew-force --no-random-sleep $extra_args $domain_args"
+}
+
+fn-letsencrypt-lego-revoke-args() {
+  declare desc="lego command line that revokes an app's certificate"
+  declare APP="$1"
+  local cert_name email server
+
+  server="$(fn-letsencrypt-computed-server "$APP")"
+  email="$(fn-letsencrypt-computed-email "$APP")"
+  cert_name="$(fn-letsencrypt-app-domains "$APP" | xargs | awk '{print $1}')"
+  echo "certificates revoke --path /certs --server $server --email $email --cert.name $cert_name"
 }
 
 fn-letsencrypt-config-hash() {
@@ -651,6 +708,8 @@ fn-letsencrypt-enable() {
   dokku_log_info2 "Enabling letsencrypt for $APP"
 
   fn-letsencrypt-check-email "$APP"
+  # before anything touches nginx, so a refusal leaves no ACME proxy behind
+  fn-letsencrypt-lego-ensure-supported
 
   if [[ "$FORCE" != "true" ]] && ! fn-letsencrypt-needs-issue "$APP"; then
     dokku_log_info1 "Certificate is still valid for $APP, skipping certificate request"
@@ -1043,4 +1102,35 @@ fn-letsencrypt-report-add-dns-provider-keys() {
       flag_map_ref+=("--letsencrypt-${sorted_key}: ${app_value}")
     fi
   done < <(printf '%s\n' "${!keyset[@]}" | sort)
+}
+
+# --- lego v5 ---
+
+fn-letsencrypt-lego-image-major-version() {
+  declare desc="print the lego major version named by the image tag, if the tag names one"
+  local version="${PLUGIN_IMAGE_VERSION#v}"
+
+  if [[ "$version" =~ ^([0-9]+)\. ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+fn-letsencrypt-lego-image-is-supported() {
+  declare desc="return 0 unless the image tag names a lego version older than v5"
+  local major
+
+  # tags such as 'latest' or a mirror's own scheme are assumed to be v5+
+  major="$(fn-letsencrypt-lego-image-major-version)"
+  [[ -z "$major" ]] || [[ "$major" -ge 5 ]]
+}
+
+fn-letsencrypt-lego-ensure-supported() {
+  declare desc="fail with an explanation when the configured lego image is older than v5"
+
+  fn-letsencrypt-lego-image-is-supported && return 0
+  dokku_log_warn "This version of the letsencrypt plugin requires lego v5 or newer,"
+  dokku_log_warn "but LETSENCRYPT_IMAGE_VERSION is set to '${PLUGIN_IMAGE_VERSION}'."
+  dokku_log_warn "Remove the LETSENCRYPT_IMAGE_VERSION override, point it at a lego v5 image,"
+  dokku_log_warn "or install letsencrypt plugin 0.25.x to keep using lego v4."
+  dokku_log_fail "Unsupported lego version"
 }
