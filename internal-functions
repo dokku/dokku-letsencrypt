@@ -444,7 +444,7 @@ fn-letsencrypt-check-email() {
 fn-letsencrypt-config-string() {
   declare desc="assemble the settings string that names an app's config hash directory (no side effects)"
   declare APP="$1"
-  local cert_timeout config dns_provider domain domain_args domains email extra_args server
+  local cert_timeout config dns_provider domain domain_args domains email extra_args key_type_arg server
 
   # Hashed into the config directory name, not passed to lego. Keep it byte-identical
   # for unchanged settings, or every app gets a new directory and a new certificate.
@@ -459,7 +459,12 @@ fn-letsencrypt-config-string() {
   cert_timeout=30
   email="$(fn-letsencrypt-computed-email "$APP")"
   extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
-  config="--pem --accept-tos --cert.timeout $cert_timeout --path /certs --server $server --email $email $extra_args $domain_args"
+  # only an explicit key type is hashed, so the default can change without reissuing
+  key_type_arg=''
+  if [[ -n "$(fn-letsencrypt-configured-key-type "$APP")" ]]; then
+    key_type_arg="--key-type $(fn-letsencrypt-computed-key-type "$APP") "
+  fi
+  config="--pem --accept-tos --cert.timeout $cert_timeout --path /certs --server $server --email $email ${key_type_arg}$extra_args $domain_args"
 
   dns_provider="$(fn-letsencrypt-computed-dns-provider "$APP")"
   if [[ -n "$dns_provider" ]]; then
@@ -498,10 +503,11 @@ fn-letsencrypt-lego-domain-args() {
 fn-letsencrypt-lego-run-args() {
   declare desc="lego command line that obtains or renews an app's certificate"
   declare APP="$1"
-  local challenge_args domain_args email extra_args server
+  local challenge_args domain_args email extra_args key_type server
 
   server="$(fn-letsencrypt-computed-server "$APP")"
   email="$(fn-letsencrypt-computed-email "$APP")"
+  key_type="$(fn-letsencrypt-computed-key-type "$APP")"
   challenge_args="$(fn-letsencrypt-lego-challenge-args "$APP")"
   domain_args="$(fn-letsencrypt-lego-domain-args "$APP")"
   extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
@@ -510,18 +516,59 @@ fn-letsencrypt-lego-run-args() {
 
   # v5 'run' only renews once lego deems it due, after a random sleep; the plugin
   # has already decided a certificate is needed
-  echo "run $challenge_args --pem --accept-tos --cert.timeout 30 --path /certs --server $server --email $email --renew-force --no-random-sleep $extra_args $domain_args"
+  # --key-type goes before lego-args so a --key-type set there still wins
+  echo "run $challenge_args --pem --accept-tos --cert.timeout 30 --path /certs --server $server --email $email --key-type $key_type --renew-force --no-random-sleep $extra_args $domain_args"
 }
 
 fn-letsencrypt-lego-revoke-args() {
   declare desc="lego command line that revokes an app's certificate"
   declare APP="$1"
-  local cert_name email server
+  local cert_name email key_type server
 
   server="$(fn-letsencrypt-computed-server "$APP")"
   email="$(fn-letsencrypt-computed-email "$APP")"
+  key_type="$(fn-letsencrypt-computed-key-type "$APP")"
   cert_name="$(fn-letsencrypt-app-domains "$APP" | xargs | awk '{print $1}')"
-  echo "certificates revoke --path /certs --server $server --email $email --cert.name $cert_name"
+  echo "certificates revoke --path /certs --server $server --email $email --key-type $key_type --cert.name $cert_name"
+}
+
+fn-letsencrypt-configured-key-type() {
+  declare desc="get the explicitly configured key type, app value first"
+  declare APP="$1"
+  local value
+
+  value="$(fn-letsencrypt-key-type "$APP")"
+  if [[ -z "$value" ]]; then
+    value="$(fn-letsencrypt-global-key-type)"
+  fi
+
+  echo "$value"
+}
+
+fn-letsencrypt-computed-key-type() {
+  declare desc="get configured key type for certificates and new accounts"
+  declare APP="$1"
+  local value
+
+  value="$(fn-letsencrypt-configured-key-type "$APP")"
+  if [[ -z "$value" ]]; then
+    value="ec384"
+  fi
+
+  echo "$value"
+}
+
+fn-letsencrypt-global-key-type() {
+  declare desc="get configured key type"
+
+  fn-plugin-property-get-default "letsencrypt" "--global" "key-type" ""
+}
+
+fn-letsencrypt-key-type() {
+  declare desc="get configured key type"
+  declare APP="$1"
+
+  fn-plugin-property-get-default "letsencrypt" "$APP" "key-type" ""
 }
 
 fn-letsencrypt-config-hash() {

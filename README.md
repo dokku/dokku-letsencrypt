@@ -25,6 +25,7 @@ This plugin now runs lego v5 instead of lego v4, which stores accounts and certi
 
 Existing certificates are not reissued by the upgrade: each app keeps its certificate until it is due for renewal. Other changes to be aware of:
 
+- **Key type.** New and renewed certificates use an ECDSA P-384 key (`ec384`), the lego v5 default; lego v4 used P-256 (`ec256`). Existing ACME accounts keep their key. To keep issuing P-256 certificates, run `dokku letsencrypt:set --global key-type ec256`. See the `key-type` property under [Configuration](#configuration).
 - **lego-args.** lego v5 renamed several flags. The plugin translates the old names when it runs lego and prints a warning; update the `lego-args` property at your convenience. Renamed: `--dns.propagation-wait` (now `--dns.propagation.wait`), `--dns.propagation-disable-ans`, `--dns-timeout`, `--kid`, `--hmac`, `--days` (now `--renew-days`), `--run-hook`, `--renew-hook` (both now `--deploy-hook`), `--http.port`, `--tls.port` and `--pfx.pass`. Ignored because they are now the default: `--dynamic`, `--disable-cn`. `--dns.disable-cp`, `--dns.propagation-rns` and `--filename` have no direct replacement and must be changed by hand. See the [lego migration guide](https://go-acme.github.io/lego/migration/cli/).
 - **Hook environment variables.** Scripts started through lego's `--deploy-hook` receive `LEGO_HOOK_*` variables instead of `LEGO_CERT_*`/`LEGO_ACCOUNT_EMAIL`.
 - **DNS resolvers.** When no `--dns.resolvers` are given, lego v5 falls back to Cloudflare (`1.1.1.1`, `1.0.0.1`) instead of Google public DNS. Hosts that only allow outgoing DNS to specific resolvers should set `--dns.resolvers` in `lego-args`.
@@ -262,7 +263,7 @@ dokku letsencrypt:set <app>|--global <property> [<value>]
 
 Sets the property to the given value, or clears it when no value is provided. The first argument can be an app name (sets the property for that app) or `--global` (sets the default for every app). When the plugin needs a property's value it first checks the app, then falls back to the global setting.
 
-Valid properties are `dns-provider`, `email`, `graceperiod`, `server`, `lego-args`, `lego-docker-options`, and any `dns-provider-*` key (used for DNS-01 credentials, see [DNS-01 challenge](#dns-01-challenge)).
+Valid properties are `dns-provider`, `email`, `graceperiod`, `key-type`, `server`, `lego-args`, `lego-docker-options`, and any `dns-provider-*` key (used for DNS-01 credentials, see [DNS-01 challenge](#dns-01-challenge)).
 
 Set a per-app value:
 
@@ -291,6 +292,7 @@ All non-secret configuration is stored via `letsencrypt:set`. App-level values t
 | `dns-provider` | (none) | Name of a [valid lego DNS provider](https://go-acme.github.io/lego/dns/). Setting this switches the app from HTTP-01 to DNS-01, which is what enables wildcard certificates. |
 | `email` | (none) | **Required.** Address used to register the ACME account. Let's Encrypt sends expiry reminders here. |
 | `graceperiod` | `2592000` (30 days) | Seconds remaining on a certificate before auto-renew tries to replace it. The Let's Encrypt certificate lifetime is 90 days, so 30 days of grace is the common default. |
+| `key-type` | `ec384` | Key type for new certificates and new ACME accounts: `ec256`, `ec384`, `rsa2048`, `rsa3072`, `rsa4096` or `rsa8192`. Changing it requests a new certificate on the next `letsencrypt:enable`. Leaving it unset follows the plugin default without reissuing existing certificates. A `--key-type` in `lego-args` takes precedence. |
 | `lego-args` | (none) | Extra arguments appended to the `lego` CLI invocation. See the [lego CLI docs](https://go-acme.github.io/lego/usage/cli/). |
 | `lego-docker-options` | (none) | Extra flags appended to `docker run` when starting the lego container. Use this for volume mounts, env files, or custom networks. This is distinct from `lego-args`, which goes to the `lego` binary itself. |
 | `server` | `default` | ACME directory URL. `default` resolves to `https://acme-v02.api.letsencrypt.org/directory`. `staging` resolves to `https://acme-staging-v02.api.letsencrypt.org/directory`. Any other value is used as a literal URL. |
