@@ -505,6 +505,8 @@ fn-letsencrypt-lego-run-args() {
   domain_args="$(fn-letsencrypt-lego-domain-args "$APP")"
   extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
 
+  extra_args="$(fn-letsencrypt-translate-lego-args "$extra_args")"
+
   # v5 'run' only renews once lego deems it due, after a random sleep; the plugin
   # has already decided a certificate is needed
   echo "run $challenge_args --pem --accept-tos --cert.timeout 30 --path /certs --server $server --email $email --renew-force --no-random-sleep $extra_args $domain_args"
@@ -1133,4 +1135,57 @@ fn-letsencrypt-lego-ensure-supported() {
   dokku_log_warn "Remove the LETSENCRYPT_IMAGE_VERSION override, point it at a lego v5 image,"
   dokku_log_warn "or install letsencrypt plugin 0.25.x to keep using lego v4."
   dokku_log_fail "Unsupported lego version"
+}
+
+fn-letsencrypt-translate-lego-args() {
+  declare desc="rewrite lego v4 flags that were renamed or removed in lego v5"
+  declare ARGS="$1"
+  local arg flag value new_flag
+  local translated=()
+  local -A renamed=(
+    ["--dns.propagation-wait"]="--dns.propagation.wait"
+    ["--dns.propagation-disable-ans"]="--dns.propagation.disable-ans"
+    ["--dns-timeout"]="--dns.timeout"
+    ["--kid"]="--eab.kid"
+    ["--hmac"]="--eab.hmac"
+    ["--days"]="--renew-days"
+    ["--run-hook"]="--deploy-hook"
+    ["--renew-hook"]="--deploy-hook"
+    ["--http.port"]="--http.address"
+    ["--tls.port"]="--tls.address"
+    ["--pfx.pass"]="--pfx.password"
+  )
+  local -A dropped=(
+    ["--dynamic"]=1
+    ["--disable-cn"]=1
+  )
+  # no 1:1 replacement; kept so lego fails loudly
+  local -A unsupported=(
+    ["--dns.disable-cp"]="--dns.propagation.wait"
+    ["--dns.propagation-rns"]="--dns.propagation.disable-rns"
+    ["--filename"]="--cert.name"
+  )
+
+  for arg in $ARGS; do
+    flag="${arg%%=*}"
+    value=""
+    if [[ "$arg" == *=* ]]; then
+      value="=${arg#*=}"
+    fi
+
+    if [[ -n "${renamed[$flag]:-}" ]]; then
+      new_flag="${renamed[$flag]}"
+      dokku_log_warn "lego-args: '$flag' was renamed to '$new_flag' in lego v5; please update the lego-args property"
+      translated+=("${new_flag}${value}")
+    elif [[ -n "${dropped[$flag]:-}" ]]; then
+      dokku_log_warn "lego-args: '$flag' no longer exists in lego v5 (its behavior is now the default); ignoring it"
+    else
+      if [[ -n "${unsupported[$flag]:-}" ]]; then
+        dokku_log_warn "lego-args: '$flag' no longer exists in lego v5; see '${unsupported[$flag]}' and https://go-acme.github.io/lego/migration/cli/"
+      fi
+      translated+=("$arg")
+    fi
+  done
+
+  echo "${translated[*]}"
 }

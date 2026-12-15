@@ -19,6 +19,7 @@ To upgrade later, run `sudo dokku plugin:update letsencrypt`. The update step al
 
 This plugin now runs lego v5 instead of lego v4. Existing certificates are not reissued by the upgrade: each app keeps its certificate until it is due for renewal. Changes to be aware of:
 
+- **lego-args.** lego v5 renamed several flags. The plugin translates the old names when it runs lego and prints a warning; update the `lego-args` property at your convenience. Renamed: `--dns.propagation-wait` (now `--dns.propagation.wait`), `--dns.propagation-disable-ans`, `--dns-timeout`, `--kid`, `--hmac`, `--days` (now `--renew-days`), `--run-hook`, `--renew-hook` (both now `--deploy-hook`), `--http.port`, `--tls.port` and `--pfx.pass`. Ignored because they are now the default: `--dynamic`, `--disable-cn`. `--dns.disable-cp`, `--dns.propagation-rns` and `--filename` have no direct replacement and must be changed by hand. See the [lego migration guide](https://go-acme.github.io/lego/migration/cli/).
 - **Hook environment variables.** Scripts started through lego's `--deploy-hook` receive `LEGO_HOOK_*` variables instead of `LEGO_CERT_*`/`LEGO_ACCOUNT_EMAIL`.
 - **DNS resolvers.** When no `--dns.resolvers` are given, lego v5 falls back to Cloudflare (`1.1.1.1`, `1.0.0.1`) instead of Google public DNS. Hosts that only allow outgoing DNS to specific resolvers should set `--dns.resolvers` in `lego-args`.
 
