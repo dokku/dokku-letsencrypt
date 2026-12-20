@@ -1316,15 +1316,25 @@ fn-letsencrypt-lego-run-migrate() {
   [[ "${1:-}" == "--" ]] && shift
   migrate_args=("$@")
 
-  # migrate prompts for confirmation and writes a suggested config into its cwd
-  docker run --rm -i \
+  # migrate prompts for confirmation and writes a suggested config into its cwd.
+  # Its output (the prompt, a donation banner and a .lego.yml with FIXMEs) only
+  # confuses Dokku users, so it is shown only when the migration fails.
+  local line output status=0
+  output="$(docker run --rm -i \
     --user "$DOCKER_USER" \
     --tmpfs /lego-migrate \
     -w /lego-migrate \
     "${volume_args[@]}" \
     "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
-    migrate --path /certs "${migrate_args[@]}" <<<"Y" 2>&1 | sed "s/^/       /"
-  return "${PIPESTATUS[0]}"
+    migrate --path /certs "${migrate_args[@]}" <<<"Y" 2>&1)" || status=$?
+
+  if [[ "$status" -ne 0 ]]; then
+    dokku_log_warn "lego migrate failed:"
+    while IFS= read -r line; do
+      echo "       $line"
+    done <<<"$output"
+  fi
+  return "$status"
 }
 
 fn-letsencrypt-lego-migrate-shared-accounts() {

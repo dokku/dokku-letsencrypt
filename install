@@ -102,7 +102,7 @@ fn-letsencrypt-migrate-lego-storage() {
 
   # install runs as root; hand the markers and backups it created to dokku
   chown -R "${DOKKU_SYSTEM_USER}:${DOKKU_SYSTEM_GROUP}" "${DOKKU_LIB_ROOT}/data/letsencrypt/--global"
-  find "$DOKKU_ROOT" -mindepth 4 -maxdepth 4 -path "*/letsencrypt/certs/*/${LETSENCRYPT_LEGO_V5_MARKER}" \
+  find -H "$DOKKU_ROOT" -mindepth 5 -maxdepth 5 -path "*/letsencrypt/certs/*/${LETSENCRYPT_LEGO_V5_MARKER}" \
     -exec chown "${DOKKU_SYSTEM_USER}:${DOKKU_SYSTEM_GROUP}" {} + 2>/dev/null || true
 }
 
