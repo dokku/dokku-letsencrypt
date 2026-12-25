@@ -1,4 +1,4 @@
-FROM goacme/lego:v4.35.2
+FROM goacme/lego:v5.10.3
 
 RUN apk add --no-cache curl bash
 

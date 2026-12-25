@@ -34,17 +34,19 @@ teardown() {
     $SUDO ls -laR "$(shared_accounts_dir)" >&2 || true
     return 1
   }
-  $SUDO test -d "$ACCOUNT_DIR/keys"
+  # lego v5 keeps the account key next to account.json, named after the account
+  $SUDO test -f "$ACCOUNT_DIR/${EMAIL}.key"
+  $SUDO test ! -d "$ACCOUNT_DIR/keys"
 
-  # capture the bytes of account.json and the entire keys/ tree
+  # capture the bytes of account.json and the account key
   account_before="$($SUDO cat "$ACCOUNT_DIR/account.json")"
-  keys_before="$($SUDO tar -cf - -C "$ACCOUNT_DIR" keys | sha256sum | awk '{print $1}')"
+  keys_before="$($SUDO sha256sum "$ACCOUNT_DIR/${EMAIL}.key" | awk '{print $1}')"
 
   run dokku letsencrypt:enable "$APP2"
   [ "$status" -eq 0 ]
 
   account_after="$($SUDO cat "$ACCOUNT_DIR/account.json")"
-  keys_after="$($SUDO tar -cf - -C "$ACCOUNT_DIR" keys | sha256sum | awk '{print $1}')"
+  keys_after="$($SUDO sha256sum "$ACCOUNT_DIR/${EMAIL}.key" | awk '{print $1}')"
 
   # second enable must reuse the same account material, not register again
   [ "$account_before" = "$account_after" ]

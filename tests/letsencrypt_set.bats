@@ -109,3 +109,12 @@ teardown() {
   echo "$output" | grep -q "Letsencrypt computed server"
   echo "$output" | grep -q "Letsencrypt computed graceperiod"
 }
+
+@test "key-type is accepted" {
+  run dokku letsencrypt:set "$APP" key-type rsa4096
+  [ "$status" -eq 0 ]
+
+  run dokku letsencrypt:report "$APP" --letsencrypt-key-type
+  [ "$status" -eq 0 ]
+  [ "$output" = "rsa4096" ]
+}

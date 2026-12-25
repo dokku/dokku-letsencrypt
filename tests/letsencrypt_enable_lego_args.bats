@@ -35,3 +35,15 @@ teardown() {
 
   [ "$baseline_hash" != "$new_hash" ]
 }
+
+@test "lego v4 flag names in lego-args are translated for lego v5" {
+  dokku letsencrypt:set "$APP" lego-args "--days=30 --dynamic"
+  run dokku letsencrypt:enable "$APP"
+  [ "$status" -eq 0 ]
+  echo "$output" | grep -qF -- "'--days' was renamed to '--renew-days'"
+  echo "$output" | grep -qF -- "'--dynamic' no longer exists"
+
+  # the stored settings, and so the config hash, keep the original spelling
+  current="$(current_config_dir "$APP")"
+  $SUDO grep -qF -- "--days=30 --dynamic" "$current/config"
+}

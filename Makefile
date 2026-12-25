@@ -28,6 +28,7 @@ setup: build-lego build-stack wait-stack install-plugin
 
 build-lego:
 	docker build -t letest-lego:latest tests/lego
+	docker build -t letest-lego-v4:latest -f tests/lego-v4/Dockerfile tests/lego
 
 build-stack:
 	mkdir -p $(LETEST_HOST_DIR)

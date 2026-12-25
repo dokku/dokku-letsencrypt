@@ -15,12 +15,29 @@ The first command installs the plugin and pulls the `dokku/letsencrypt` Docker i
 
 To upgrade later, run `sudo dokku plugin:update letsencrypt`. The update step also migrates legacy `DOKKU_LETSENCRYPT_*` environment variables (`_EMAIL`, `_GRACEPERIOD`, `_ARGS`, `_SERVER`) and the older `lego-docker-args` property to their current property names, so no manual reconfiguration is needed.
 
+### Upgrading to lego v5
+
+This plugin now runs lego v5 instead of lego v4, which stores accounts and certificates in a different layout. The plugin migrates existing storage for you:
+
+- `plugin:update` runs `lego migrate` against the shared ACME accounts and every app's certificate directories, without contacting the ACME server.
+- If storage could not be migrated, `letsencrypt:enable`, `letsencrypt:auto-renew` and `letsencrypt:revoke` refuse to run lego against it for that app and say so, because lego v5 would otherwise register a new ACME account. Fix the cause shown in the update output, then run `sudo dokku plugin:install` to retry the migration.
+- Before migrating anything, the plugin writes a tarball of the old files to `/var/lib/dokku/data/letsencrypt/--global/backups/`. lego v4 cannot read migrated storage, so keep these backups if you might want to go back to lego v4.
+
+Existing certificates are not reissued by the upgrade: each app keeps its certificate until it is due for renewal. Other changes to be aware of:
+
+- **Key type.** New and renewed certificates use an ECDSA P-384 key (`ec384`), the lego v5 default; lego v4 used P-256 (`ec256`). Existing ACME accounts keep their key. To keep issuing P-256 certificates, run `dokku letsencrypt:set --global key-type ec256`. See the `key-type` property under [Configuration](#configuration).
+- **lego-args.** lego v5 renamed several flags. The plugin translates the old names when it runs lego and prints a warning; update the `lego-args` property at your convenience. Renamed: `--dns.propagation-wait` (now `--dns.propagation.wait`), `--dns.propagation-disable-ans`, `--dns-timeout`, `--kid`, `--hmac`, `--days` (now `--renew-days`), `--run-hook`, `--renew-hook` (both now `--deploy-hook`), `--http.port`, `--tls.port` and `--pfx.pass`. Ignored because they are now the default: `--dynamic`, `--disable-cn`. `--dns.disable-cp`, `--dns.propagation-rns` and `--filename` have no direct replacement and must be changed by hand. See the [lego migration guide](https://go-acme.github.io/lego/migration/cli/).
+- **Hook environment variables.** Scripts started through lego's `--deploy-hook` receive `LEGO_HOOK_*` variables instead of `LEGO_CERT_*`/`LEGO_ACCOUNT_EMAIL`.
+- **DNS resolvers.** When no `--dns.resolvers` are given, lego v5 falls back to Cloudflare (`1.1.1.1`, `1.0.0.1`) instead of Google public DNS. Hosts that only allow outgoing DNS to specific resolvers should set `--dns.resolvers` in `lego-args`.
+
+lego v4 is no longer supported. If `LETSENCRYPT_IMAGE_VERSION` points at a lego v4 tag, the plugin refuses to run lego and tells you so; `plugin:update` then leaves the existing files untouched. To keep using lego v4, stay on letsencrypt plugin 0.25.x.
+
 You can influence what the install and update commands do via the following host-level environment variables:
 
 | Variable | Default | Description |
 |---|---|---|
 | `LETSENCRYPT_IMAGE` | `dokku/letsencrypt` | Docker image used for the lego container. Override this if you maintain a fork or a mirror. |
-| `LETSENCRYPT_IMAGE_VERSION` | image tag from this repo's `Dockerfile` | Tag of the lego image to pull and run. |
+| `LETSENCRYPT_IMAGE_VERSION` | image tag from this repo's `Dockerfile` | Tag of the lego image to pull and run. Must be lego v5 or newer. |
 | `LETSENCRYPT_DISABLE_PULL` | (unset) | Set to `true` to skip `docker pull` during install and update. Useful on air-gapped hosts where the image is already loaded. |
 
 ## Usage
@@ -246,7 +263,7 @@ dokku letsencrypt:set <app>|--global <property> [<value>]
 
 Sets the property to the given value, or clears it when no value is provided. The first argument can be an app name (sets the property for that app) or `--global` (sets the default for every app). When the plugin needs a property's value it first checks the app, then falls back to the global setting.
 
-Valid properties are `dns-provider`, `email`, `graceperiod`, `server`, `lego-args`, `lego-docker-options`, and any `dns-provider-*` key (used for DNS-01 credentials, see [DNS-01 challenge](#dns-01-challenge)).
+Valid properties are `dns-provider`, `email`, `graceperiod`, `key-type`, `server`, `lego-args`, `lego-docker-options`, and any `dns-provider-*` key (used for DNS-01 credentials, see [DNS-01 challenge](#dns-01-challenge)).
 
 Set a per-app value:
 
@@ -275,6 +292,7 @@ All non-secret configuration is stored via `letsencrypt:set`. App-level values t
 | `dns-provider` | (none) | Name of a [valid lego DNS provider](https://go-acme.github.io/lego/dns/). Setting this switches the app from HTTP-01 to DNS-01, which is what enables wildcard certificates. |
 | `email` | (none) | **Required.** Address used to register the ACME account. Let's Encrypt sends expiry reminders here. |
 | `graceperiod` | `2592000` (30 days) | Seconds remaining on a certificate before auto-renew tries to replace it. The Let's Encrypt certificate lifetime is 90 days, so 30 days of grace is the common default. |
+| `key-type` | `ec384` | Key type for new certificates and new ACME accounts: `ec256`, `ec384`, `rsa2048`, `rsa3072`, `rsa4096` or `rsa8192`. Changing it requests a new certificate on the next `letsencrypt:enable`. Leaving it unset follows the plugin default without reissuing existing certificates. A `--key-type` in `lego-args` takes precedence. |
 | `lego-args` | (none) | Extra arguments appended to the `lego` CLI invocation. See the [lego CLI docs](https://go-acme.github.io/lego/usage/cli/). |
 | `lego-docker-options` | (none) | Extra flags appended to `docker run` when starting the lego container. Use this for volume mounts, env files, or custom networks. This is distinct from `lego-args`, which goes to the `lego` binary itself. |
 | `server` | `default` | ACME directory URL. `default` resolves to `https://acme-v02.api.letsencrypt.org/directory`. `staging` resolves to `https://acme-staging-v02.api.letsencrypt.org/directory`. Any other value is used as a literal URL. |
