@@ -111,7 +111,8 @@ fn-letsencrypt-acme-execute-challenge() {
   config_dirs="$(fn-letsencrypt-configure-and-get-dir "$APP")"
   host_config_dir="$(echo "$config_dirs" | cut -d: -f1)"
   container_config_dir="$(echo "$config_dirs" | cut -d: -f2)"
-  read -r -a config <"$container_config_dir/config"
+  local lego_argv=()
+  read -r -a lego_argv <<<"$(fn-letsencrypt-lego-run-args "$APP")"
   local docker_options_argv=()
   if [[ -f "$container_config_dir/docker_options" ]]; then
     read -r -a docker_options_argv <"$container_config_dir/docker_options"
@@ -137,7 +138,7 @@ fn-letsencrypt-acme-execute-challenge() {
       -v "$(fn-letsencrypt-shared-accounts-host-dir):/certs/accounts" \
       "${docker_options_argv[@]}" \
       "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
-      "${config[@]}" run 2>&1
+      "${lego_argv[@]}" 2>&1
   } 9>"$shared_accounts_lock" | tee "$lego_log" | sed "s/^/       /"
 
   local exit_code=${PIPESTATUS[0]}
@@ -168,6 +169,9 @@ fn-letsencrypt-acme-revoke() {
   declare desc="perform actual certificate revocation"
   local APP="$1"
 
+  fn-letsencrypt-lego-ensure-supported
+  fn-letsencrypt-lego-ensure-migrated "$APP"
+
   fn-letsencrypt-create-root "$APP"
 
   challenge_mode="HTTP-01"
@@ -186,7 +190,8 @@ fn-letsencrypt-acme-revoke() {
   config_dirs="$(fn-letsencrypt-configure-and-get-dir "$APP")"
   host_config_dir="$(echo "$config_dirs" | cut -d: -f1)"
   container_config_dir="$(echo "$config_dirs" | cut -d: -f2)"
-  read -r -a config <"$container_config_dir/config"
+  local lego_argv=()
+  read -r -a lego_argv <<<"$(fn-letsencrypt-lego-revoke-args "$APP")"
   local docker_options_argv=()
   if [[ -f "$container_config_dir/docker_options" ]]; then
     read -r -a docker_options_argv <"$container_config_dir/docker_options"
@@ -222,7 +227,7 @@ fn-letsencrypt-acme-revoke() {
       "${account_volume_args[@]}" \
       "${docker_options_argv[@]}" \
       "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
-      "${config[@]}" revoke 2>&1
+      "${lego_argv[@]}" 2>&1
   } 9>"$shared_accounts_lock" | tee "$lego_log" | sed "s/^/       /"
 
   local exit_code=${PIPESTATUS[0]}
@@ -437,10 +442,12 @@ fn-letsencrypt-check-email() {
 }
 
 fn-letsencrypt-config-string() {
-  declare desc="assemble the lego command-line config string (no side effects)"
+  declare desc="assemble the settings string that names an app's config hash directory (no side effects)"
   declare APP="$1"
-  local cert_timeout config dns_provider domain domain_args domains email extra_args server
+  local cert_timeout config dns_provider domain domain_args domains email extra_args key_type_arg server
 
+  # Hashed into the config directory name, not passed to lego. Keep it byte-identical
+  # for unchanged settings, or every app gets a new directory and a new certificate.
   server="$(fn-letsencrypt-computed-server "$APP")"
 
   domains="$(fn-letsencrypt-app-domains "$APP")"
@@ -452,7 +459,12 @@ fn-letsencrypt-config-string() {
   cert_timeout=30
   email="$(fn-letsencrypt-computed-email "$APP")"
   extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
-  config="--pem --accept-tos --cert.timeout $cert_timeout --path /certs --server $server --email $email $extra_args $domain_args"
+  # only an explicit key type is hashed, so the default can change without reissuing
+  key_type_arg=''
+  if [[ -n "$(fn-letsencrypt-configured-key-type "$APP")" ]]; then
+    key_type_arg="--key-type $(fn-letsencrypt-computed-key-type "$APP") "
+  fi
+  config="--pem --accept-tos --cert.timeout $cert_timeout --path /certs --server $server --email $email ${key_type_arg}$extra_args $domain_args"
 
   dns_provider="$(fn-letsencrypt-computed-dns-provider "$APP")"
   if [[ -n "$dns_provider" ]]; then
@@ -462,6 +474,101 @@ fn-letsencrypt-config-string() {
   fi
 
   echo "$config"
+}
+
+fn-letsencrypt-lego-challenge-args() {
+  declare desc="lego flags selecting the challenge type for an app"
+  declare APP="$1"
+  local dns_provider
+
+  dns_provider="$(fn-letsencrypt-computed-dns-provider "$APP")"
+  if [[ -n "$dns_provider" ]]; then
+    echo "--dns $dns_provider"
+  else
+    echo "--http --http.webroot /webroot"
+  fi
+}
+
+fn-letsencrypt-lego-domain-args() {
+  declare desc="lego --domains flags for an app"
+  declare APP="$1"
+  local domain domain_args=''
+
+  for domain in $(fn-letsencrypt-app-domains "$APP"); do
+    domain_args="$domain_args --domains $domain"
+  done
+  echo "${domain_args# }"
+}
+
+fn-letsencrypt-lego-run-args() {
+  declare desc="lego command line that obtains or renews an app's certificate"
+  declare APP="$1"
+  local challenge_args domain_args email extra_args key_type server
+
+  server="$(fn-letsencrypt-computed-server "$APP")"
+  email="$(fn-letsencrypt-computed-email "$APP")"
+  key_type="$(fn-letsencrypt-computed-key-type "$APP")"
+  challenge_args="$(fn-letsencrypt-lego-challenge-args "$APP")"
+  domain_args="$(fn-letsencrypt-lego-domain-args "$APP")"
+  extra_args="$(fn-letsencrypt-computed-lego-args "$APP")"
+
+  extra_args="$(fn-letsencrypt-translate-lego-args "$extra_args")"
+
+  # v5 'run' only renews once lego deems it due, after a random sleep; the plugin
+  # has already decided a certificate is needed
+  # --key-type goes before lego-args so a --key-type set there still wins
+  echo "run $challenge_args --pem --accept-tos --cert.timeout 30 --path /certs --server $server --email $email --key-type $key_type --renew-force --no-random-sleep $extra_args $domain_args"
+}
+
+fn-letsencrypt-lego-revoke-args() {
+  declare desc="lego command line that revokes an app's certificate"
+  declare APP="$1"
+  local cert_name email key_type server
+
+  server="$(fn-letsencrypt-computed-server "$APP")"
+  email="$(fn-letsencrypt-computed-email "$APP")"
+  key_type="$(fn-letsencrypt-computed-key-type "$APP")"
+  cert_name="$(fn-letsencrypt-app-domains "$APP" | xargs | awk '{print $1}')"
+  echo "certificates revoke --path /certs --server $server --email $email --key-type $key_type --cert.name $cert_name"
+}
+
+fn-letsencrypt-configured-key-type() {
+  declare desc="get the explicitly configured key type, app value first"
+  declare APP="$1"
+  local value
+
+  value="$(fn-letsencrypt-key-type "$APP")"
+  if [[ -z "$value" ]]; then
+    value="$(fn-letsencrypt-global-key-type)"
+  fi
+
+  echo "$value"
+}
+
+fn-letsencrypt-computed-key-type() {
+  declare desc="get configured key type for certificates and new accounts"
+  declare APP="$1"
+  local value
+
+  value="$(fn-letsencrypt-configured-key-type "$APP")"
+  if [[ -z "$value" ]]; then
+    value="ec384"
+  fi
+
+  echo "$value"
+}
+
+fn-letsencrypt-global-key-type() {
+  declare desc="get configured key type"
+
+  fn-plugin-property-get-default "letsencrypt" "--global" "key-type" ""
+}
+
+fn-letsencrypt-key-type() {
+  declare desc="get configured key type"
+  declare APP="$1"
+
+  fn-plugin-property-get-default "letsencrypt" "$APP" "key-type" ""
 }
 
 fn-letsencrypt-config-hash() {
@@ -493,6 +600,9 @@ fn-letsencrypt-configure-and-get-dir() {
   config_hash="$(fn-letsencrypt-config-hash "$APP")"
   config_dir="$le_root/certs/$config_hash"
   mkdir -p "$config_dir"
+  if ! fn-letsencrypt-lego-storage-needs-migration "$config_dir"; then
+    touch "$config_dir/$LETSENCRYPT_LEGO_V5_MARKER"
+  fi
 
   rm -f "$config_dir/docker.env"
   touch "$config_dir/docker.env"
@@ -651,6 +761,8 @@ fn-letsencrypt-enable() {
   dokku_log_info2 "Enabling letsencrypt for $APP"
 
   fn-letsencrypt-check-email "$APP"
+  # before anything touches nginx, so a refusal leaves no ACME proxy behind
+  fn-letsencrypt-lego-ensure-supported
 
   if [[ "$FORCE" != "true" ]] && ! fn-letsencrypt-needs-issue "$APP"; then
     dokku_log_info1 "Certificate is still valid for $APP, skipping certificate request"
@@ -658,6 +770,7 @@ fn-letsencrypt-enable() {
     return 0
   fi
 
+  fn-letsencrypt-lego-ensure-migrated "$APP"
   fn-letsencrypt-ensure-http-port "$APP"
   fn-letsencrypt-acme-proxy-enable "$APP"
   fn-letsencrypt-acme-execute-challenge "$APP" || EXIT_CODE=$? # remove ACME proxy even if this fails
@@ -1043,4 +1156,259 @@ fn-letsencrypt-report-add-dns-provider-keys() {
       flag_map_ref+=("--letsencrypt-${sorted_key}: ${app_value}")
     fi
   done < <(printf '%s\n' "${!keyset[@]}" | sort)
+}
+
+# --- lego v5 ---
+
+# marks a lego storage root as using the v5 layout
+LETSENCRYPT_LEGO_V5_MARKER=".lego-v5"
+
+fn-letsencrypt-lego-image-major-version() {
+  declare desc="print the lego major version named by the image tag, if the tag names one"
+  local version="${PLUGIN_IMAGE_VERSION#v}"
+
+  if [[ "$version" =~ ^([0-9]+)\. ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+fn-letsencrypt-lego-image-is-supported() {
+  declare desc="return 0 unless the image tag names a lego version older than v5"
+  local major
+
+  # tags such as 'latest' or a mirror's own scheme are assumed to be v5+
+  major="$(fn-letsencrypt-lego-image-major-version)"
+  [[ -z "$major" ]] || [[ "$major" -ge 5 ]]
+}
+
+fn-letsencrypt-lego-ensure-supported() {
+  declare desc="fail with an explanation when the configured lego image is older than v5"
+
+  fn-letsencrypt-lego-image-is-supported && return 0
+  dokku_log_warn "This version of the letsencrypt plugin requires lego v5 or newer,"
+  dokku_log_warn "but LETSENCRYPT_IMAGE_VERSION is set to '${PLUGIN_IMAGE_VERSION}'."
+  dokku_log_warn "Remove the LETSENCRYPT_IMAGE_VERSION override, point it at a lego v5 image,"
+  dokku_log_warn "or install letsencrypt plugin 0.25.x to keep using lego v4."
+  dokku_log_fail "Unsupported lego version"
+}
+
+fn-letsencrypt-lego-ensure-migrated() {
+  declare desc="fail when storage this app's lego run would use is still in the lego v4 layout"
+  declare APP="$1"
+  local account_dir config_dir
+
+  # lego v5 silently creates a new account key when it finds a v4-layout account
+  account_dir="$(fn-letsencrypt-shared-accounts-dir)/$(fn-letsencrypt-account-server-dir "$APP")/$(fn-letsencrypt-computed-email "$APP")"
+  config_dir="$DOKKU_ROOT/$APP/letsencrypt/certs/$(fn-letsencrypt-config-hash "$APP")"
+
+  if [[ ! -d "$account_dir/keys" ]] && ! fn-letsencrypt-lego-storage-needs-migration "$config_dir"; then
+    return 0
+  fi
+
+  dokku_log_warn "letsencrypt storage for $APP is still in the lego v4 layout."
+  dokku_log_warn "It is migrated when the plugin is installed or updated; run 'sudo dokku plugin:install' to retry."
+  dokku_log_fail "Storage not migrated to lego v5"
+}
+
+fn-letsencrypt-translate-lego-args() {
+  declare desc="rewrite lego v4 flags that were renamed or removed in lego v5"
+  declare ARGS="$1"
+  local arg flag value new_flag
+  local translated=()
+  local -A renamed=(
+    ["--dns.propagation-wait"]="--dns.propagation.wait"
+    ["--dns.propagation-disable-ans"]="--dns.propagation.disable-ans"
+    ["--dns-timeout"]="--dns.timeout"
+    ["--kid"]="--eab.kid"
+    ["--hmac"]="--eab.hmac"
+    ["--days"]="--renew-days"
+    ["--run-hook"]="--deploy-hook"
+    ["--renew-hook"]="--deploy-hook"
+    ["--http.port"]="--http.address"
+    ["--tls.port"]="--tls.address"
+    ["--pfx.pass"]="--pfx.password"
+  )
+  local -A dropped=(
+    ["--dynamic"]=1
+    ["--disable-cn"]=1
+  )
+  # no 1:1 replacement; kept so lego fails loudly
+  local -A unsupported=(
+    ["--dns.disable-cp"]="--dns.propagation.wait"
+    ["--dns.propagation-rns"]="--dns.propagation.disable-rns"
+    ["--filename"]="--cert.name"
+  )
+
+  for arg in $ARGS; do
+    flag="${arg%%=*}"
+    value=""
+    if [[ "$arg" == *=* ]]; then
+      value="=${arg#*=}"
+    fi
+
+    if [[ -n "${renamed[$flag]:-}" ]]; then
+      new_flag="${renamed[$flag]}"
+      dokku_log_warn "lego-args: '$flag' was renamed to '$new_flag' in lego v5; please update the lego-args property"
+      translated+=("${new_flag}${value}")
+    elif [[ -n "${dropped[$flag]:-}" ]]; then
+      dokku_log_warn "lego-args: '$flag' no longer exists in lego v5 (its behavior is now the default); ignoring it"
+    else
+      if [[ -n "${unsupported[$flag]:-}" ]]; then
+        dokku_log_warn "lego-args: '$flag' no longer exists in lego v5; see '${unsupported[$flag]}' and https://go-acme.github.io/lego/migration/cli/"
+      fi
+      translated+=("$arg")
+    fi
+  done
+
+  echo "${translated[*]}"
+}
+
+fn-letsencrypt-lego-storage-needs-migration() {
+  declare desc="return 0 when a lego storage root still holds v4-layout files"
+  declare ROOT="$1"
+
+  [[ -d "$ROOT" ]] || return 1
+  [[ -f "$ROOT/$LETSENCRYPT_LEGO_V5_MARKER" ]] && return 1
+
+  if [[ -d "$ROOT/accounts" ]] && [[ -n "$(find "$ROOT/accounts" -mindepth 3 -maxdepth 3 -type d -name keys -print -quit 2>/dev/null)" ]]; then
+    return 0
+  fi
+
+  # directories are marked before lego v5 uses them, so unmarked certificates are v4
+  if compgen -G "$ROOT/certificates/*.json" >/dev/null; then
+    return 0
+  fi
+
+  return 1
+}
+
+fn-letsencrypt-lego-accounts-need-migration() {
+  declare desc="return 0 when the shared accounts directory still holds v4-layout accounts"
+  declare ACCOUNTS_DIR="$1"
+
+  [[ -d "$ACCOUNTS_DIR" ]] || return 1
+  [[ -n "$(find "$ACCOUNTS_DIR" -mindepth 3 -maxdepth 3 -type d -name keys -print -quit 2>/dev/null)" ]]
+}
+
+fn-letsencrypt-lego-backup() {
+  declare desc="write a private tarball of a lego storage directory before migrating it"
+  declare SOURCE_DIR="$1" LABEL="$2"
+  local backups_dir backup_file
+
+  backups_dir="$DOKKU_LIB_ROOT/data/letsencrypt/--global/backups"
+  mkdir -p "$backups_dir"
+  chmod 0700 "$backups_dir"
+  backup_file="$backups_dir/lego-v4-${LABEL}-$(date +%Y%m%d%H%M%S).tar.gz"
+
+  (umask 077 && tar -czf "$backup_file" -C "$SOURCE_DIR" .) || return 1
+  echo "$backup_file"
+}
+
+fn-letsencrypt-lego-run-migrate() {
+  declare desc="run 'lego migrate' at /certs; args: docker user, volume args, '--', migrate flags"
+  declare DOCKER_USER="$1"
+  shift 1
+  local volume_args=() migrate_args=()
+  while [[ $# -gt 0 ]] && [[ "$1" != "--" ]]; do
+    volume_args+=("$1")
+    shift
+  done
+  [[ "${1:-}" == "--" ]] && shift
+  migrate_args=("$@")
+
+  # migrate prompts for confirmation and writes a suggested config into its cwd.
+  # Its output (the prompt, a donation banner and a .lego.yml with FIXMEs) only
+  # confuses Dokku users, so it is shown only when the migration fails.
+  local line output status=0
+  output="$(docker run --rm -i \
+    --user "$DOCKER_USER" \
+    --tmpfs /lego-migrate \
+    -w /lego-migrate \
+    "${volume_args[@]}" \
+    "${PLUGIN_IMAGE}:${PLUGIN_IMAGE_VERSION}" \
+    migrate --path /certs "${migrate_args[@]}" <<<"Y" 2>&1)" || status=$?
+
+  if [[ "$status" -ne 0 ]]; then
+    dokku_log_warn "lego migrate failed:"
+    while IFS= read -r line; do
+      echo "       $line"
+    done <<<"$output"
+  fi
+  return "$status"
+}
+
+fn-letsencrypt-lego-migrate-shared-accounts() {
+  declare desc="migrate the shared accounts directory to the lego v5 layout"
+  declare ACCOUNTS_DIR="$1" ACCOUNTS_HOST_DIR="$2" DOCKER_USER="$3"
+  local backup_file
+
+  [[ -d "$ACCOUNTS_DIR" ]] || return 0
+
+  fn-letsencrypt-lego-accounts-need-migration "$ACCOUNTS_DIR" || return 0
+
+  dokku_log_info1 "Migrating shared ACME accounts to the lego v5 layout"
+  if ! backup_file="$(fn-letsencrypt-lego-backup "$ACCOUNTS_DIR" "shared-accounts")"; then
+    dokku_log_warn "Could not back up $ACCOUNTS_DIR; not migrating it"
+    return 1
+  fi
+  dokku_log_verbose "Backup written to $backup_file"
+
+  fn-letsencrypt-lego-run-migrate "$DOCKER_USER" \
+    -v "$ACCOUNTS_HOST_DIR:/certs/accounts" -- --account-only
+}
+
+fn-letsencrypt-lego-migrate-config-dir() {
+  declare desc="migrate one per-app config hash directory to the lego v5 layout"
+  declare CONFIG_DIR="$1" CONFIG_HOST_DIR="$2" LABEL="$3" DOCKER_USER="$4"
+  local backup_file
+
+  [[ -d "$CONFIG_DIR" ]] || return 0
+
+  if ! fn-letsencrypt-lego-storage-needs-migration "$CONFIG_DIR"; then
+    touch "$CONFIG_DIR/$LETSENCRYPT_LEGO_V5_MARKER"
+    return 0
+  fi
+
+  if grep -qE -- '(^| )--filename([ =]|$)' "$CONFIG_DIR/config" 2>/dev/null; then
+    dokku_log_warn "$CONFIG_DIR was created with lego's --filename flag, which 'lego migrate' cannot handle"
+    dokku_log_warn "Remove --filename from lego-args and run 'dokku letsencrypt:enable <app> --force' to issue a fresh certificate"
+    return 1
+  fi
+
+  dokku_log_info1 "Migrating $LABEL to the lego v5 layout"
+  if ! backup_file="$(fn-letsencrypt-lego-backup "$CONFIG_DIR" "$LABEL")"; then
+    dokku_log_warn "Could not back up $CONFIG_DIR; not migrating it"
+    return 1
+  fi
+  dokku_log_verbose "Backup written to $backup_file"
+
+  fn-letsencrypt-lego-run-migrate "$DOCKER_USER" -v "$CONFIG_HOST_DIR:/certs" -- || return $?
+  touch "$CONFIG_DIR/$LETSENCRYPT_LEGO_V5_MARKER"
+}
+
+fn-letsencrypt-lego-migrate-all() {
+  declare desc="migrate every lego storage root on the host to the lego v5 layout"
+  declare DOCKER_USER="$1"
+  local app_le_certs config_dir app hash status=0
+
+  fn-letsencrypt-lego-migrate-shared-accounts \
+    "$DOKKU_LIB_ROOT/data/letsencrypt/--global/accounts" \
+    "$DOKKU_LIB_HOST_ROOT/data/letsencrypt/--global/accounts" \
+    "$DOCKER_USER" || status=1
+
+  for app_le_certs in "$DOKKU_ROOT"/*/letsencrypt/certs; do
+    [[ -d "$app_le_certs" ]] || continue
+    app="$(basename "$(dirname "$(dirname "$app_le_certs")")")"
+    while IFS= read -r config_dir; do
+      [[ -n "$config_dir" ]] || continue
+      hash="$(basename "$config_dir")"
+      fn-letsencrypt-lego-migrate-config-dir \
+        "$config_dir" \
+        "${DOKKU_HOST_ROOT:-$DOKKU_ROOT}/$app/letsencrypt/certs/$hash" \
+        "$app-$hash" \
+        "$DOCKER_USER" || status=1
+    done < <(find "$app_le_certs" -mindepth 1 -maxdepth 1 -type d)
+  done
+
+  return "$status"
 }

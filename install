@@ -2,6 +2,7 @@
 source "$PLUGIN_AVAILABLE_PATH/config/functions"
 source "$PLUGIN_CORE_AVAILABLE_PATH/common/property-functions"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config"
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/internal-functions"
 set -eo pipefail
 [[ $DOKKU_TRACE ]] && set -x
 
@@ -82,6 +83,29 @@ fn-letsencrypt-migrate-properties() {
   done
 }
 
+fn-letsencrypt-migrate-lego-storage() {
+  declare desc="migrate existing lego v4 storage to the lego v5 layout"
+  local docker_user
+
+  if ! fn-letsencrypt-lego-image-is-supported; then
+    dokku_log_warn "LETSENCRYPT_IMAGE_VERSION is set to '${PLUGIN_IMAGE_VERSION}', but this plugin version requires lego v5 or newer."
+    dokku_log_warn "Certificates cannot be issued or renewed until the override is removed; existing lego v4 files are left untouched."
+    return
+  fi
+
+  docker_user="$(id -u "$DOKKU_SYSTEM_USER"):$(id -g "$DOKKU_SYSTEM_USER")"
+  # not fatal: enable and revoke refuse to run lego against unmigrated storage
+  if ! fn-letsencrypt-lego-migrate-all "$docker_user"; then
+    dokku_log_warn "Some letsencrypt storage could not be migrated to the lego v5 layout; see the output above."
+    dokku_log_warn "Affected apps cannot be renewed until 'sudo dokku plugin:install' migrates it."
+  fi
+
+  # install runs as root; hand the markers and backups it created to dokku
+  chown -R "${DOKKU_SYSTEM_USER}:${DOKKU_SYSTEM_GROUP}" "${DOKKU_LIB_ROOT}/data/letsencrypt/--global"
+  find -H "$DOKKU_ROOT" -mindepth 5 -maxdepth 5 -path "*/letsencrypt/certs/*/${LETSENCRYPT_LEGO_V5_MARKER}" \
+    -exec chown "${DOKKU_SYSTEM_USER}:${DOKKU_SYSTEM_GROUP}" {} + 2>/dev/null || true
+}
+
 plugin-install() {
   pull-docker-image() {
     declare IMAGE="$1"
@@ -119,6 +143,7 @@ plugin-install() {
   chown -R "${DOKKU_SYSTEM_USER}:${DOKKU_SYSTEM_GROUP}" "${DOKKU_LIB_ROOT}/data/letsencrypt"
   fn-plugin-property-setup "letsencrypt"
   fn-letsencrypt-migrate-properties
+  fn-letsencrypt-migrate-lego-storage
 }
 
 plugin-install "$@"

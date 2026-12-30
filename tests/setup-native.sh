@@ -64,9 +64,9 @@ sudo dokku letsencrypt:set --global email "${LETSENCRYPT_TEST_EMAIL}"
 # resolver has no view of the .test TLD), and skip the TXT-record
 # propagation check: pebble-challtestsrv answers the TXT lookups pebble
 # itself does, but it does not implement SOA queries, so lego's
-# zone-discovery step fails. `--dns.propagation-wait` replaces the SOA
+# zone-discovery step fails. `--dns.propagation.wait` replaces the SOA
 # walk with a fixed wait, which is plenty since challtestsrv applies
 # `/set-txt` writes immediately.
-sudo dokku letsencrypt:set --global lego-args "--dns.resolvers=172.17.0.1:8053 --dns.propagation-wait=1s"
+sudo dokku letsencrypt:set --global lego-args "--dns.resolvers=172.17.0.1:8053 --dns.propagation.wait=1s"
 
 log "Setup complete"

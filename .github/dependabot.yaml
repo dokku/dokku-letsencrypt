@@ -2,9 +2,15 @@
 version: 2
 updates:
   - package-ecosystem: "docker"
-    directory: "/"
+    directories:
+      - "/"
+      - "/tests/lego"
     schedule:
       interval: "daily"
+    groups:
+      lego:
+        patterns:
+          - "goacme/lego"
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
